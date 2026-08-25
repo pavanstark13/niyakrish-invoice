@@ -44,6 +44,28 @@ export async function withTransaction(fn) {
   }
 }
 
+// Raises a sequence counter to at least the highest number already present in the table it
+// numbers, so the next claim cannot collide with a row that already exists.
+//
+// The counter and the table drift apart easily — a record imported or restored under its
+// original number, a number typed in by hand, a counter reset. Once `sequences.value` sits
+// below `MAX(invoice_no)`, nextSeq() hands back a number that is already taken: the INSERT
+// dies on the UNIQUE index (the save appears to do nothing), or the client sees that number
+// already in its list and issues an UPDATE instead — silently overwriting a real invoice.
+// Calling this first, inside the same transaction, closes that gap permanently.
+//
+// `table`/`column` are SQL identifiers, so they are interpolated rather than parameterised;
+// callers pass string literals only, never anything derived from a request.
+export async function syncSeqToMax(client, key, table, column) {
+  await client.query(
+    `UPDATE sequences SET value = GREATEST(value, COALESCE((
+       SELECT MAX(NULLIF(regexp_replace(${column}, '\\D', '', 'g'), '')::bigint)
+       FROM ${table}
+     ), 0)) WHERE key = $1`,
+    [key]
+  );
+}
+
 // Atomically claims the next value for a sequence key (invoice_seq/quote_seq/po_seq/gp_seq)
 // inside an existing transaction client — call this from within withTransaction() alongside
 // the record insert so the claim and the insert commit together.

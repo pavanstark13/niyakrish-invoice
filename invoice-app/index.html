@@ -3407,6 +3407,17 @@ table.list-table tbody td {
       quotations: [], purchaseOrders: [], companySettings: null,
     };
 
+    // Which saved invoice the builder is currently editing, or null when the form holds a
+    // brand-new one. This — not "does a record with this number exist?" — is what decides
+    // update-vs-create on save. Deciding it by number meant that typing an existing number
+    // into the MANUAL field, or AUTO mode previewing a number that was already taken, turned
+    // the next save into a silent UPDATE that overwrote a real invoice with whatever was on
+    // screen. It fails safe: anything that forgets to set it counts as a new invoice, which
+    // at worst gets rejected as a duplicate rather than destroying data.
+    // Set by loadInvoice({ saved: true }) and by a successful create; cleared by newInvoice()
+    // and by deleting the open invoice.
+    let _loadedInvoiceNo = null;
+
     function getStoredInvoices()  { return _cache.invoices; }
     function getStoredCustomers() { return _cache.customers; }
     function getStoredPayments()  { return _cache.payments; }
@@ -3429,6 +3440,15 @@ table.list-table tbody td {
       const idx = _cache.invoices.findIndex(i => i.invoiceNo === inv.invoiceNo);
       if (idx >= 0) _cache.invoices[idx] = inv; else _cache.invoices.push(inv);
       dashboardRefreshIfActive();
+    }
+    // Same idea for customers: create/update both return the saved record, so a single-record
+    // change costs no extra fetch.
+    function upsertCustomerInCache(cust) {
+      if (!cust || !cust.id) return;
+      const idx = _cache.customers.findIndex(c => c.id === cust.id);
+      if (idx >= 0) _cache.customers[idx] = cust; else _cache.customers.push(cust);
+      _cache.customers.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      if (_isDashboardActive()) updateDashboardMetrics();
     }
     function removeInvoiceFromCache(invoiceNo) {
       _cache.invoices = _cache.invoices.filter(i => i.invoiceNo !== invoiceNo);
@@ -4925,7 +4945,7 @@ table.list-table tbody td {
 
     function loadInvoiceFromHistory(no) {
       const inv = getStoredInvoices().find(x => x.invoiceNo === no);
-      if (inv) { loadInvoice(inv); switchView('invoice'); showToast('Invoice #' + no + ' loaded', 'success'); }
+      if (inv) { loadInvoice(inv, { saved: true }); switchView('invoice'); showToast('Invoice #' + no + ' loaded', 'success'); }
     }
 
     async function deleteInvoice(no) {
@@ -4933,6 +4953,9 @@ table.list-table tbody td {
       try{
         await Api.invoices.delete(no);
         removeInvoiceFromCache(no);
+        // If the builder still has it open, it's no longer a saved record — a further save
+        // must create rather than try to update a row that's gone.
+        if (_loadedInvoiceNo === no) _loadedInvoiceNo = null;
         renderHistoryView();
         showToast('Invoice #' + no + ' deleted', 'success');
       }catch(e){
@@ -5220,7 +5243,7 @@ table.list-table tbody td {
     // ======= INVOICE NO AUTO / MANUAL MODE =======
     let invoiceNoAutoMode = true;
 
-    function toggleInvoiceNoMode() {
+    async function toggleInvoiceNoMode() {
       invoiceNoAutoMode = !invoiceNoAutoMode;
       const input = document.getElementById('invoiceNo');
       const badge = document.getElementById('inv-no-mode-badge');
@@ -5232,7 +5255,14 @@ table.list-table tbody td {
         badge.style.background = '#4f46e5';
         btn.textContent = '✎ Edit';
         btn.style.background = '#4f46e5';
-        showToast('Invoice No locked to AUTO sequence', 'success');
+        // Switching back on an unsaved invoice put whatever had been typed manually back
+        // under an AUTO badge. Re-read the real next number instead. An invoice that's
+        // already saved keeps its number — the toggle only affects what a new one gets.
+        if (!_loadedInvoiceNo) {
+          try { input.value = await peekNextInvoiceNo(); }
+          catch (e) { console.warn('Could not refresh next invoice number:', e); }
+        }
+        showToast('Invoice No locked to AUTO sequence — next is #' + input.value, 'success');
       } else {
         input.readOnly = false;
         input.style.background = '#fffbeb';
@@ -5288,8 +5318,10 @@ table.list-table tbody td {
           else { pricing.push(item); updated = true; }
         });
         if (updated) {
-          await Api.customers.update(exists.id, { ...exists, pricing });
-          await refreshCustomers();
+          // Patch the one customer from the response rather than re-listing all of them —
+          // this ran on every single invoice save, so it was a whole extra round trip (and a
+          // full customers+pricing join) per save.
+          upsertCustomerInCache(await Api.customers.update(exists.id, { ...exists, pricing }));
           loadAutofills();
         }
         return false;
@@ -5308,7 +5340,7 @@ table.list-table tbody td {
         });
       });
 
-      await Api.customers.create({
+      upsertCustomerInCache(await Api.customers.create({
         name: custName,
         phone: inv.customer?.phone || '',
         gstin: inv.customer?.gstin || '',
@@ -5316,8 +5348,7 @@ table.list-table tbody td {
         site: inv.customer?.site || '',
         pincode: inv.customer?.pin || '',
         pricing,
-      });
-      await refreshCustomers();
+      }));
       loadAutofills();
       return true; // new customer created
     }
@@ -5556,7 +5587,10 @@ table.list-table tbody td {
       return data;
     }
 
-    function loadInvoice(inv){
+    // Pass { saved: true } when `inv` came from the database (history, All Invoices, a create
+    // response). Leave it off for a freshly built, not-yet-saved invoice.
+    function loadInvoice(inv, opts){
+      _loadedInvoiceNo = (opts && opts.saved) ? (inv.invoiceNo || null) : null;
       // Header
       document.getElementById('invoiceNo').value = inv.invoiceNo || '';
       const _dateEl = document.getElementById('invoiceDate');
@@ -5621,18 +5655,25 @@ table.list-table tbody td {
     async function saveInvoiceToStorage(){
       recalcAll();
       const inv = serializeInvoice();
-      const existing = getStoredInvoices().find(x => x.invoiceNo === inv.invoiceNo);
 
       let saved;
-      if(existing) {
-        // Updating an existing saved invoice — the server doesn't touch paid_amount/status
-        // on update, so the response already reflects whatever they already were.
+      if (_loadedInvoiceNo && _loadedInvoiceNo === inv.invoiceNo) {
+        // Editing the invoice that is actually open — the server doesn't touch
+        // paid_amount/status on update, so the response already reflects what they were.
         saved = await Api.invoices.update(inv.invoiceNo, inv);
       } else {
-        // Brand-new invoice — the server assigns the real invoice number atomically as part
-        // of this call, which may differ from whatever was merely previewed in the read-only
-        // field: two devices can preview the same number before either one saves.
+        // A new invoice. In MANUAL mode the typed number is sent as the number to use and the
+        // server rejects it with a 409 if it's taken; in AUTO mode the server assigns the
+        // number atomically, which may differ from the previewed one (two devices can preview
+        // the same number before either saves).
+        if (!invoiceNoAutoMode) {
+          inv.manualNumber = true;
+        } else {
+          // Never let a stale preview decide the number — the server picks it.
+          delete inv.invoiceNo;
+        }
         saved = await Api.invoices.create(inv);
+        _loadedInvoiceNo = saved.invoiceNo;
         const invNoField = document.getElementById('invoiceNo');
         if (invNoField) invNoField.value = saved.invoiceNo;
       }
@@ -5647,7 +5688,11 @@ table.list-table tbody td {
 
     // ======= Modal: View Invoices & Custom Filters =======
     async function viewInvoices(){
-      await saveInvoiceToStorage();
+      // Only flush pending edits to an invoice that is already saved. Opening a read-only
+      // list used to run a full save, which on a half-filled or blank builder either created
+      // a stray invoice or (when the number in the field belonged to an existing record)
+      // overwrote that record with the blank form.
+      if (_loadedInvoiceNo) await trySave();
       populateInvoicesList();
       const invoicesModal = document.getElementById('invoicesModal');
       if (invoicesModal) invoicesModal.classList.remove('hidden');
@@ -5747,12 +5792,14 @@ table.list-table tbody td {
 
     function loadInvoiceByNo(no){
       const inv = getStoredInvoices().find(x=>x.invoiceNo===no);
-      if(inv){ loadInvoice(inv); closeInvoices(); }
+      if(inv){ loadInvoice(inv, { saved: true }); closeInvoices(); }
     }
 
     // ======= Actions =======
     async function printInvoice(){
-      await saveInvoiceToStorage();
+      // Non-fatal: a save that's refused (e.g. a manual number already in use) shouldn't
+      // swallow the print — the toast explains it and the sheet still prints.
+      await trySave();
       const panel = document.getElementById('view-invoice');
       const sheet = document.getElementById('sheet');
       
@@ -5825,7 +5872,12 @@ table.list-table tbody td {
     // ---------- Print Helpers ----------
     async function trySave(){
       try { await saveInvoiceToStorage(); }
-      catch(e){ console.warn('Skipping save:', e); }
+      catch(e){
+        // Surface it — a save that quietly does nothing is how an invoice goes missing. The
+        // common case here is a 409 from MANUAL mode: the number typed is already in use.
+        console.warn('Skipping save:', e);
+        showToast(e.message || 'Invoice could not be saved.', 'error');
+      }
     }
 
     // Shrinks a .sheet element to fit within one A4 print page if its natural content height
@@ -6018,7 +6070,7 @@ table.list-table tbody td {
       try{
         const saved = await Api.invoices.create(dupInvoice); // server assigns the real number
         upsertInvoiceInCache(saved);
-        loadInvoice(saved);
+        loadInvoice(saved, { saved: true });
         showToast('✓ Invoice duplicated as #' + saved.invoiceNo, 'success');
       }catch(e){
         showToast(e.message || 'Could not duplicate invoice.', 'error');
@@ -6604,7 +6656,14 @@ table.list-table tbody td {
       const activeId = document.querySelector('.view-panel.active')?.id;
       if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
-        if (activeId === 'view-invoice') { await saveInvoiceToStorage(); showToast('✓ Invoice saved (Ctrl+S)', 'success'); }
+        if (activeId === 'view-invoice') {
+          try {
+            const no = await saveInvoiceToStorage();
+            showToast('✓ Invoice #' + no + ' saved (Ctrl+S)', 'success');
+          } catch (err) {
+            showToast(err.message || 'Invoice could not be saved.', 'error');
+          }
+        }
       } else if (e.key === 'p' || e.key === 'P') {
         e.preventDefault();
         if (activeId === 'view-invoice') printInvoice();

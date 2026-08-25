@@ -71,10 +71,14 @@ async function updateCustomer(id, req, res) {
         );
       }
     }
-    return c;
+    // Return the saved record in the same shape as create/list rather than a bare
+    // { ok: true }, so callers can patch their one cached customer from the response instead
+    // of re-listing every customer just to observe a single change.
+    const { rows: savedPricing } = await client.query('SELECT * FROM customer_pricing WHERE customer_id = $1', [id]);
+    return toJson(c, savedPricing);
   });
   if (!result) return res.status(404).json({ error: 'Customer not found' });
-  res.status(200).json({ ok: true });
+  res.status(200).json(result);
 }
 
 async function deleteCustomer(id, res) {

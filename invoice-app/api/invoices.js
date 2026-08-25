@@ -2,12 +2,14 @@
 // path segment).
 //
 //   GET    /api/invoices                  list
-//   POST   /api/invoices                  create (server assigns invoice_no atomically)
+//   POST   /api/invoices                  create — server assigns invoice_no atomically,
+//                                         unless body.manualNumber is true, in which case
+//                                         body.invoiceNo is used verbatim (409 if taken)
 //   GET    /api/invoices?no=779           get one
 //   PUT    /api/invoices?no=779           update (content only — paid_amount/status untouched)
 //   DELETE /api/invoices?no=779           delete
 //   POST   /api/invoices?action=mark-paid body: { invoiceNo } — mark fully paid + record payment
-import { query, withTransaction, nextSeq } from './_lib/db.js';
+import { query, withTransaction, nextSeq, syncSeqToMax } from './_lib/db.js';
 import { requireAuth } from './_lib/auth.js';
 import { invoiceRowToJson } from './_lib/serialize.js';
 
@@ -26,6 +28,14 @@ async function listInvoices(req, res) {
   res.status(200).json(invoices.map(inv => invoiceRowToJson(inv, rowsByInvoice.get(inv.id) || [])));
 }
 
+// A number typed in the builder's MANUAL mode. Digits get the same 3-wide zero padding the
+// auto sequence produces, so "80" and "080" can't end up as two different invoices; anything
+// else (e.g. "779-A") is kept verbatim.
+function normalizeManualNo(raw) {
+  const no = String(raw ?? '').trim();
+  return /^\d+$/.test(no) ? no.padStart(3, '0') : no;
+}
+
 async function createInvoice(req, res) {
   const body = req.body || {};
   const cust = body.customer || {};
@@ -34,50 +44,97 @@ async function createInvoice(req, res) {
   const totals = body.totals || {};
   if (!cust.name) return res.status(400).json({ error: 'Customer name is required' });
 
-  const result = await withTransaction(async (client) => {
-    const seq = await nextSeq(client, 'invoice_seq');
-    const invoiceNo = String(seq).padStart(3, '0');
+  // MANUAL mode: the number the user typed is the number the invoice gets. Previously the
+  // body's invoiceNo was ignored here and every create consumed the auto sequence, so a
+  // manually numbered invoice was either filed under a different number or — when the
+  // sequence had fallen behind the invoices actually issued — rejected outright by the
+  // UNIQUE index, which is why manual invoices appeared not to register at all.
+  const manualNumber = body.manualNumber === true;
+  const rawManualNo = String(body.invoiceNo ?? '').trim();
+  const manualNo = manualNumber ? normalizeManualNo(rawManualNo) : '';
+  if (manualNumber && !manualNo) {
+    return res.status(400).json({ error: 'Invoice number is required in manual mode' });
+  }
 
-    const { rows: [inv] } = await client.query(
-      `INSERT INTO invoices (
-         invoice_no, invoice_date, po_number,
-         customer_name, customer_phone, customer_gstin, customer_addr, customer_site, customer_pin,
-         hsn_code, hsn_desc, product_name, driver_name, vehicle_no,
-         sub_total, cgst_total, sgst_total, tcs_amount, net_amount,
-         amount_words, remarks
-       ) VALUES ($1,$2,$3, $4,$5,$6,$7,$8,$9, $10,$11,$12,$13,$14, $15,$16,$17,$18,$19, $20,$21)
-       RETURNING *`,
-      [
-        invoiceNo, body.invoiceDate, body.poNumber || '',
-        cust.name, cust.phone || '', cust.gstin || '', cust.address || '', cust.site || '', cust.pin || '',
-        product.hsnCode || '38245010', product.hsnDesc || 'READY MIX CONCRETE', product.productName || 'Ready Mix Concrete',
-        product.driverName || '', product.vehicleNo || '',
-        totals.subTotal || 0, totals.cgstTotal || 0, totals.sgstTotal || 0, totals.tcsAmount || 0, totals.netAmount || 0,
-        body.amountWords || '', body.remarks || '',
-      ]
-    );
+  let result;
+  try {
+    result = await withTransaction(async (client) => {
+      let invoiceNo;
+      if (manualNumber) {
+        // Check the padded and the as-typed form: any legacy record stored unpadded ("80"
+        // rather than "080") still counts as the same invoice to the person typing it.
+        const { rows: [clash] } = await client.query(
+          'SELECT invoice_no FROM invoices WHERE invoice_no = $1 OR invoice_no = $2',
+          [manualNo, rawManualNo]
+        );
+        if (clash) {
+          throw Object.assign(
+            new Error(`Invoice ${clash.invoice_no} already exists — open it from All Invoices to edit it, or use a different number.`),
+            { statusCode: 409 }
+          );
+        }
+        invoiceNo = manualNo;
+        // Keep AUTO mode past anything issued by hand, so the next automatic number doesn't
+        // land on one the user already used.
+        const digits = parseInt(manualNo.replace(/\D/g, ''), 10);
+        if (Number.isFinite(digits)) {
+          await client.query('UPDATE sequences SET value = GREATEST(value, $1) WHERE key = $2', [digits, 'invoice_seq']);
+        }
+      } else {
+        // Heal any drift between the counter and the invoices actually on file before
+        // claiming, so the claimed number can never be one that already exists.
+        await syncSeqToMax(client, 'invoice_seq', 'invoices', 'invoice_no');
+        const seq = await nextSeq(client, 'invoice_seq');
+        invoiceNo = String(seq).padStart(3, '0');
+      }
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      await client.query(
-        `INSERT INTO invoice_rows (invoice_id, position, grade, qty, rate, disc_pct, cgst_pct, sgst_pct)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [inv.id, i, r.grade || '', r.qty || 0, r.rate || 0, r.disc_pct || 0, r.cgst_pct ?? 9, r.sgst_pct ?? 9]
+      const { rows: [inv] } = await client.query(
+        `INSERT INTO invoices (
+           invoice_no, invoice_date, po_number,
+           customer_name, customer_phone, customer_gstin, customer_addr, customer_site, customer_pin,
+           hsn_code, hsn_desc, product_name, driver_name, vehicle_no,
+           sub_total, cgst_total, sgst_total, tcs_amount, net_amount,
+           amount_words, remarks
+         ) VALUES ($1,$2,$3, $4,$5,$6,$7,$8,$9, $10,$11,$12,$13,$14, $15,$16,$17,$18,$19, $20,$21)
+         RETURNING *`,
+        [
+          invoiceNo, body.invoiceDate, body.poNumber || '',
+          cust.name, cust.phone || '', cust.gstin || '', cust.address || '', cust.site || '', cust.pin || '',
+          product.hsnCode || '38245010', product.hsnDesc || 'READY MIX CONCRETE', product.productName || 'Ready Mix Concrete',
+          product.driverName || '', product.vehicleNo || '',
+          totals.subTotal || 0, totals.cgstTotal || 0, totals.sgstTotal || 0, totals.tcsAmount || 0, totals.netAmount || 0,
+          body.amountWords || '', body.remarks || '',
+        ]
       );
-    }
 
-    // Customer auto-registration/pricing-sync is handled client-side (autoSaveCustomerFromInvoice
-    // in index.html), called after every invoice save — both create and update — so it lives
-    // in one place rather than duplicated here (and racing the client's own create call on
-    // the unique customer-name index).
-    //
-    // Re-select the rows just inserted rather than reusing the request body: the DB has
-    // already applied the real defaults (cgst_pct/sgst_pct etc.) for any field the client
-    // omitted, so this is what actually got persisted — not a second, possibly-inconsistent
-    // (and previously NaN-prone) copy of them.
-    const { rows: savedRows } = await client.query('SELECT * FROM invoice_rows WHERE invoice_id = $1 ORDER BY position', [inv.id]);
-    return invoiceRowToJson(inv, savedRows);
-  });
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        await client.query(
+          `INSERT INTO invoice_rows (invoice_id, position, grade, qty, rate, disc_pct, cgst_pct, sgst_pct)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [inv.id, i, r.grade || '', r.qty || 0, r.rate || 0, r.disc_pct || 0, r.cgst_pct ?? 9, r.sgst_pct ?? 9]
+        );
+      }
+
+      // Customer auto-registration/pricing-sync is handled client-side (autoSaveCustomerFromInvoice
+      // in index.html), called after every invoice save — both create and update — so it lives
+      // in one place rather than duplicated here (and racing the client's own create call on
+      // the unique customer-name index).
+      //
+      // Re-select the rows just inserted rather than reusing the request body: the DB has
+      // already applied the real defaults (cgst_pct/sgst_pct etc.) for any field the client
+      // omitted, so this is what actually got persisted — not a second, possibly-inconsistent
+      // (and previously NaN-prone) copy of them.
+      const { rows: savedRows } = await client.query('SELECT * FROM invoice_rows WHERE invoice_id = $1 ORDER BY position', [inv.id]);
+      return invoiceRowToJson(inv, savedRows);
+    });
+  } catch (e) {
+    // 23505 = unique_violation on invoices.invoice_no. Reachable only if another request
+    // claimed the same number between this transaction's sync and its insert; report it as
+    // the conflict it is rather than as a generic 500 the user can't act on.
+    const status = e.statusCode || (e.code === '23505' ? 409 : 500);
+    return res.status(status).json({ error: status === 500 ? 'Could not save invoice' : e.message });
+  }
 
   res.status(201).json(result);
 }
@@ -95,6 +152,9 @@ async function updateInvoice(invoiceNo, req, res) {
   const product = body.product || {};
   const rows = Array.isArray(body.rows) ? body.rows : [];
   const totals = body.totals || {};
+  // Same guard as create. Without it an empty builder form could PUT a blank customer over a
+  // real invoice and wipe it — create rejected that shape, update quietly accepted it.
+  if (!cust.name) return res.status(400).json({ error: 'Customer name is required' });
 
   const result = await withTransaction(async (client) => {
     const { rows: [inv] } = await client.query(
