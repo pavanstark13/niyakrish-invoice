@@ -1743,14 +1743,21 @@ table.list-table tbody td {
             <label>Customer Name</label>
             <input id="custName" type="text" list="customer-names-list" autocomplete="off" placeholder="Start typing to search saved customers…"/>
             <datalist id="customer-names-list"></datalist>
-            <div class="field-row">
-              <div style="width:220px">
+            <!-- Wraps to two full-width rows on a phone. With fixed 220px/150px widths and
+                 the row's default nowrap, both boxes were force-shrunk instead (GSTIN down to
+                 ~123px, too narrow for a 15-character number) and sat jammed side by side. -->
+            <div class="field-row" style="flex-wrap:wrap;">
+              <div style="flex:1 1 200px; min-width:200px;">
                 <label>Customer Phone</label>
                 <input id="custPhone" type="text"/>
               </div>
-              <div style="width:150px">
-                <label>GSTIN &nbsp;<span id="gstin-badge" style="font-size:9px;font-weight:700;"></span></label>
+              <div style="flex:1 1 190px; min-width:190px;">
+                <label>GSTIN</label>
                 <input id="custGSTIN" type="text" style="width:100%;text-transform:uppercase;" oninput="validateGSTIN(this); lookupCustomerByGSTINInvoice();" placeholder="29AAKCN0823D1ZM"/>
+                <!-- Status lives under the input, not inside the <label>. As label text it
+                     wrapped the label to two lines the moment a lookup ran, which is what made
+                     the GSTIN cell swell and swallow the phone field on a narrow screen. -->
+                <div id="gstin-badge" class="no-print" style="font-size:10px;font-weight:700;min-height:13px;margin-top:2px;"></div>
               </div>
             </div>
             <label style="margin-top:6px;">Customer Address</label>
@@ -3825,33 +3832,24 @@ table.list-table tbody td {
       return { name, address, pincode, state };
     }
 
+    // Goes through our own /api/gstin only. The direct appyflow.in call and the
+    // corsproxy.io / allorigins.win fallbacks that used to follow it could never succeed
+    // from the browser anyway (CORS, and the shared free-tier key they used is dead), so all
+    // they did was send the customer's GSTIN to two unaffiliated public proxies and stall the
+    // form for another ~24s of timeouts before reporting failure.
     async function _fetchGSTINDetails(gstin) {
-      // Build target URL for appyflow.in (free Indian GST API)
-      const target = `https://appyflow.in/api/verifyGST?gstNo=${encodeURIComponent(gstin)}&key=allkey`;
-
-      // Preferred: same-origin Vercel serverless function (api/gstin.js) — the browser
-      // never talks to appyflow.in or a third-party CORS proxy directly. The direct call and
-      // public-proxy fallbacks only matter when running the file outside Vercel (e.g. a
-      // plain local `python -m http.server`, where /api/gstin doesn't exist).
-      const attempts = [
-        { url: `/api/gstin?gstin=${encodeURIComponent(gstin)}`, raw: true },
-        { url: target, raw: true },
-        { url: `https://corsproxy.io/?url=${encodeURIComponent(target)}`, raw: true },
-        { url: `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`, raw: true }
-      ];
-
-      let lastErr;
-      for (const { url } of attempts) {
-        try {
-          const res = await fetch(url, { method: 'GET', headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(8000) });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const d = await res.json();
-          return _parseGSTINResponse(d);
-        } catch(e) {
-          lastErr = e;
-        }
-      }
-      throw lastErr || new Error('All GST lookup attempts failed');
+      const res = await fetch(`/api/gstin?gstin=${encodeURIComponent(gstin)}`, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+        credentials: 'same-origin',
+        signal: AbortSignal.timeout(12000),
+      });
+      let d = null;
+      try { d = await res.json(); } catch { /* non-JSON body */ }
+      // Carry the server's explanation ("not set up", "Invalid Key Secret", "GSTIN not
+      // found") through to the UI instead of collapsing everything into one dead end.
+      if (!res.ok) throw new Error((d && d.error) || `GST lookup failed (${res.status})`);
+      return _parseGSTINResponse(d);
     }
 
     function _setGSTINStatus(elId, msg, color) {
@@ -3900,7 +3898,7 @@ table.list-table tbody td {
         _setGSTINStatus('cust-gstin-status', '✓ Auto-filled from GST portal', '#16a34a');
         showToast('✓ Business details fetched from GST portal', 'success');
       } catch(e) {
-        _setGSTINStatus('cust-gstin-status', '⚠ GST lookup unavailable — fill manually', '#d97706');
+        _setGSTINStatus('cust-gstin-status', '⚠ ' + (e.message || 'GST lookup unavailable') + ' — fill manually', '#d97706');
       }
     }
 
@@ -3947,7 +3945,7 @@ table.list-table tbody td {
         showToast('✓ Business details fetched from GST portal', 'success');
       } catch(e) {
         if (badge) { badge.textContent = '⚠ lookup failed'; badge.style.color = '#d97706'; }
-        showToast('⚠ GST portal unavailable — please fill name & address manually', 'warning');
+        showToast('⚠ ' + (e.message || 'GST portal unavailable') + ' — please fill name & address manually', 'warning');
       }
     }
 
