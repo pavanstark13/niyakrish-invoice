@@ -158,8 +158,11 @@ async function updateInvoice(invoiceNo, req, res) {
 
   const result = await withTransaction(async (client) => {
     const { rows: [inv] } = await client.query(
+      // invoice_date keeps whatever is already stored when the request sends nothing — an
+      // invoice's own date is not something a save should be able to blank out. (invoice_date
+      // is NOT NULL, so a bare $1 would have failed outright on a null date anyway.)
       `UPDATE invoices SET
-         invoice_date=$1, po_number=$2,
+         invoice_date=COALESCE(NULLIF($1,''), invoice_date), po_number=$2,
          customer_name=$3, customer_phone=$4, customer_gstin=$5, customer_addr=$6, customer_site=$7, customer_pin=$8,
          hsn_code=$9, hsn_desc=$10, product_name=$11, driver_name=$12, vehicle_no=$13,
          sub_total=$14, cgst_total=$15, sgst_total=$16, tcs_amount=$17, net_amount=$18,
@@ -167,7 +170,7 @@ async function updateInvoice(invoiceNo, req, res) {
        WHERE invoice_no = $21
        RETURNING *`,
       [
-        body.invoiceDate, body.poNumber || '',
+        body.invoiceDate || '', body.poNumber || '',
         cust.name, cust.phone || '', cust.gstin || '', cust.address || '', cust.site || '', cust.pin || '',
         product.hsnCode || '38245010', product.hsnDesc || 'READY MIX CONCRETE', product.productName || 'Ready Mix Concrete',
         product.driverName || '', product.vehicleNo || '',

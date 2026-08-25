@@ -3267,6 +3267,27 @@ table.list-table tbody td {
     function _localDateTimeStr(d){ const n=d||new Date(); return `${n.getFullYear()}-${_pad2(n.getMonth()+1)}-${_pad2(n.getDate())}T${_pad2(n.getHours())}:${_pad2(n.getMinutes())}`; }
     function _localDateStr(d){ const n=d||new Date(); return `${n.getFullYear()}-${_pad2(n.getMonth()+1)}-${_pad2(n.getDate())}`; }
 
+    // invoice_date is a plain text column and what it holds depends on which era of the app
+    // wrote the row: the current builder writes 'YYYY-MM-DDTHH:mm', but records migrated from
+    // the old app can hold a full ISO string ('2025-03-14T09:30:00.000Z'), a bare date, or a
+    // dd/mm/yyyy string. An <input type="datetime-local"> silently REJECTS anything but its
+    // own format — assigning one of the others leaves the field empty, with no error — so a
+    // historical invoice opened with a blank date and the next save wrote that blank back.
+    // Normalise first, and return '' only when the value is genuinely unreadable; callers
+    // decide what to do about that, and must not silently substitute the current time.
+    function _toDateTimeLocal(v){
+      if (!v) return '';
+      const s = String(v).trim();
+      let m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);          // already ours (± seconds)
+      if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`;
+      m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);                                // date only
+      if (m) return `${m[1]}-${m[2]}-${m[3]}T00:00`;
+      m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2}))?/); // dd/mm/yyyy
+      if (m) return `${m[3]}-${_pad2(m[2])}-${_pad2(m[1])}T${_pad2(m[4]||0)}:${m[5]||'00'}`;
+      const d = new Date(s);                                                   // e.g. ISO with a Z
+      return isNaN(d.getTime()) ? '' : _localDateTimeStr(d);
+    }
+
     function numberToWords(num){
       const a=["","One","Two","Three","Four","Five","Six","Seven","Eight","Nine","Ten","Eleven","Twelve","Thirteen","Fourteen","Fifteen","Sixteen","Seventeen","Eighteen","Nineteen"];
       const b=["","","Twenty","Thirty","Forty","Fifty","Sixty","Seventy","Eighty","Ninety"];
@@ -3424,6 +3445,10 @@ table.list-table tbody td {
     // Set by loadInvoice({ saved: true }) and by a successful create; cleared by newInvoice()
     // and by deleting the open invoice.
     let _loadedInvoiceNo = null;
+    // The open invoice's stored date exactly as the database holds it. Kept so a save can put
+    // it back untouched when the date field couldn't render it (an unrecognised legacy format
+    // leaves the input blank) — otherwise saving a historical invoice would erase its date.
+    let _loadedInvoiceDateRaw = '';
 
     function getStoredInvoices()  { return _cache.invoices; }
     function getStoredCustomers() { return _cache.customers; }
@@ -5549,7 +5574,9 @@ table.list-table tbody td {
 
       const data = {
         invoiceNo:   document.getElementById('invoiceNo').value,
-        invoiceDate: document.getElementById('invoiceDate').value,
+        // Fall back to the stored value when the field is blank, so an invoice whose legacy
+        // date format the input can't display keeps that date instead of losing it on save.
+        invoiceDate: document.getElementById('invoiceDate').value || _loadedInvoiceDateRaw || '',
         dueDate:     document.getElementById('dueDate')?.value || '',
         poNumber:    document.getElementById('poNumber').value,
         customer: {
@@ -5588,11 +5615,20 @@ table.list-table tbody td {
     // Pass { saved: true } when `inv` came from the database (history, All Invoices, a create
     // response). Leave it off for a freshly built, not-yet-saved invoice.
     function loadInvoice(inv, opts){
-      _loadedInvoiceNo = (opts && opts.saved) ? (inv.invoiceNo || null) : null;
+      const _isSaved = !!(opts && opts.saved);
+      _loadedInvoiceNo = _isSaved ? (inv.invoiceNo || null) : null;
+      _loadedInvoiceDateRaw = _isSaved ? (inv.invoiceDate || '') : '';
       // Header
       document.getElementById('invoiceNo').value = inv.invoiceNo || '';
       const _dateEl = document.getElementById('invoiceDate');
-      if(_dateEl){ _dateEl.value = inv.invoiceDate || _localDateTimeStr(); _dateEl.dataset.manuallySet = '1'; }
+      if(_dateEl){
+        // A saved invoice keeps its own date, full stop. `inv.invoiceDate || _localDateTimeStr()`
+        // meant any stored date the field couldn't render — or an empty one — was replaced by
+        // the current time, so opening an old invoice silently re-dated it to today and the
+        // next print/save wrote that in permanently. Only a brand-new invoice defaults to now.
+        _dateEl.value = _toDateTimeLocal(inv.invoiceDate) || (_isSaved ? '' : _localDateTimeStr());
+        _dateEl.dataset.manuallySet = '1';
+      }
       document.getElementById('poNumber').value = inv.poNumber || '';
       if (document.getElementById('dueDate')) document.getElementById('dueDate').value = inv.dueDate || '';
       // Customer
