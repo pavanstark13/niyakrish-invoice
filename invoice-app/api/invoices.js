@@ -14,7 +14,14 @@ import { requireAuth } from './_lib/auth.js';
 import { invoiceRowToJson } from './_lib/serialize.js';
 
 async function listInvoices(req, res) {
-  const { rows: invoices } = await query('SELECT * FROM invoices ORDER BY invoice_no');
+  // Ordered by the NUMBER in invoice_no, not the text. invoice_no is text (it has to be —
+  // manual numbers like "779-A" exist), and text ordering puts '999' above '1678', so once
+  // numbering crossed 1000 the newest invoices stopped being the newest rows in every list
+  // built from this response. Anything with no digits at all sorts last, by its own text.
+  const { rows: invoices } = await query(
+    `SELECT * FROM invoices
+     ORDER BY NULLIF(regexp_replace(invoice_no, '\\D', '', 'g'), '')::bigint NULLS LAST, invoice_no`
+  );
   if (!invoices.length) return res.status(200).json([]);
   const { rows: allRows } = await query(
     'SELECT * FROM invoice_rows WHERE invoice_id = ANY($1) ORDER BY invoice_id, position',

@@ -18,7 +18,19 @@ async function apiFetch(path, { method = 'GET', body } = {}) {
   try { data = await res.json(); } catch { /* empty body, e.g. some 204s */ }
 
   if (!res.ok) {
-    const err = new Error((data && data.error) || `Request failed (${res.status})`);
+    // The session cookie lasts 24h; a tab left open past that keeps working entirely from
+    // its in-memory cache while every write silently 401s. The server's bare "Not
+    // authenticated" is not something the person printing an invoice can act on, so say what
+    // actually has to happen — otherwise a dead session looks like a save that just didn't
+    // take, and the invoice gets printed with a number the books never recorded.
+    // Only requireAuth's generic 'Not authenticated' means the session died; the login and
+    // change-password routes also answer 401, and their own messages ('Incorrect username or
+    // password') must survive untouched.
+    const serverMessage = data && data.error;
+    const message = res.status === 401 && serverMessage === 'Not authenticated'
+      ? 'Your session has expired — reload the page and sign in again before saving.'
+      : serverMessage || `Request failed (${res.status})`;
+    const err = new Error(message);
     err.status = res.status;
     throw err;
   }

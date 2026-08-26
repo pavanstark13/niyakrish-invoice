@@ -674,6 +674,21 @@
         display: none !important;
       }
       .print-only { display: block !important; }
+
+      /* Placeholder text is a hint for whoever is filling the form in — it must never
+         reach the printed invoice. Chrome renders an empty input's placeholder in print
+         output exactly as it does on screen, which is how the customer GSTIN box printed
+         an example GSTIN as the customer's own on invoices for customers who have none.
+         Blanking placeholders at print time covers every field at once, so no future
+         placeholder can leak onto a document either. */
+      input::placeholder, textarea::placeholder {
+        color: transparent !important;
+        opacity: 0 !important;
+      }
+      input::-webkit-input-placeholder, textarea::-webkit-input-placeholder {
+        color: transparent !important;
+        opacity: 0 !important;
+      }
       /* Force ALL backgrounds & colors to print exactly */
       * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
       /* Force colored backgrounds to print */
@@ -1753,7 +1768,7 @@ table.list-table tbody td {
               </div>
               <div style="flex:1 1 190px; min-width:190px;">
                 <label>GSTIN</label>
-                <input id="custGSTIN" type="text" style="width:100%;text-transform:uppercase;" oninput="validateGSTIN(this); lookupCustomerByGSTINInvoice();" placeholder="29AAKCN0823D1ZM"/>
+                <input id="custGSTIN" type="text" style="width:100%;text-transform:uppercase;" oninput="validateGSTIN(this); lookupCustomerByGSTINInvoice();" placeholder="Customer GSTIN (optional)"/>
                 <!-- Status lives under the input, not inside the <label>. As label text it
                      wrapped the label to two lines the moment a lookup ran, which is what made
                      the GSTIN cell swell and swallow the phone field on a narrow screen. -->
@@ -2042,7 +2057,7 @@ table.list-table tbody td {
               </div>
               <div class="form-group" style="margin-bottom:10px;">
                 <label>GSTIN &nbsp;<span style="font-size:9px;color:#6b7280;">(auto-fills name &amp; address from GST portal)</span></label>
-                <input type="text" id="cust-gstin" placeholder="29AAKCN0823D1ZM" oninput="lookupCustomerByGSTIN()" style="text-transform:uppercase;">
+                <input type="text" id="cust-gstin" placeholder="15-digit GSTIN" oninput="lookupCustomerByGSTIN()" style="text-transform:uppercase;">
                 <div id="cust-gstin-status" style="font-size:10px; margin-top:2px; min-height:14px;"></div>
               </div>
               <div class="form-group" style="margin-bottom:10px;">
@@ -3495,6 +3510,25 @@ table.list-table tbody td {
         catch (e) { /* deleted or renumbered elsewhere in the meantime — safe to ignore */ }
       }));
     }
+    // Compares two invoice/quote/PO numbers by the NUMBER they contain, ascending, so
+    // '1678' sorts above '999' instead of below it. These numbers are stored as text
+    // (manual ones like '779-A' are allowed) and String.localeCompare — what every list
+    // here sorted by — compares them character by character, so the moment numbering
+    // crossed 1000 the newest invoice stopped appearing at the top of History and All
+    // Invoices, and the highest number visible was no longer the highest number issued.
+    // Numbers with no digits at all sort last, among themselves by text.
+    function _docNoValue(no) {
+      const digits = String(no ?? '').replace(/\D/g, '');
+      return digits ? parseInt(digits, 10) : NaN;
+    }
+    function compareDocNo(a, b) {
+      const x = _docNoValue(a), y = _docNoValue(b);
+      if (Number.isNaN(x) && Number.isNaN(y)) return String(a ?? '').localeCompare(String(b ?? ''));
+      if (Number.isNaN(x)) return 1;
+      if (Number.isNaN(y)) return -1;
+      return x - y || String(a ?? '').localeCompare(String(b ?? ''));
+    }
+
     // Minimal client-side pagination — keeps the rendered DOM size constant regardless of how
     // large a list grows. Rendering every filtered row into the DOM on every keystroke (the
     // previous behavior of both the History view and the "All Invoices" modal) is what was
@@ -4894,7 +4928,7 @@ table.list-table tbody td {
       if (custFilter) data = data.filter(i => _nameMatch(i.customer?.name, custFilter));
       if (statusFilter) data = data.filter(i => (i.status || 'Unpaid').toLowerCase() === statusFilter.toLowerCase());
 
-      data.sort((a,b) => String(b.invoiceNo || '').localeCompare(String(a.invoiceNo || '')));
+      data.sort((a,b) => compareDocNo(b.invoiceNo, a.invoiceNo));
 
       // Stats row
       const statsEl = document.getElementById('hist-stats-row');
@@ -5791,7 +5825,7 @@ table.list-table tbody td {
       }
 
       // Sort by Invoice Number chronologically
-      data.sort((a, b) => String(a.invoiceNo || "").localeCompare(String(b.invoiceNo || "")));
+      data.sort((a, b) => compareDocNo(a.invoiceNo, b.invoiceNo));
 
       const { pageRows, pageIndex, totalPages, total } = _paginate('invoicesModal', data, 50);
       const modalPageIndEl = document.getElementById('invoicesModal-page-indicator');
@@ -5831,9 +5865,7 @@ table.list-table tbody td {
 
     // ======= Actions =======
     async function printInvoice(){
-      // Non-fatal: a save that's refused (e.g. a manual number already in use) shouldn't
-      // swallow the print — the toast explains it and the sheet still prints.
-      await trySave();
+      if (!await saveBeforePrint()) return;
       const panel = document.getElementById('view-invoice');
       const sheet = document.getElementById('sheet');
       
@@ -5904,14 +5936,32 @@ table.list-table tbody td {
     }
 
     // ---------- Print Helpers ----------
+    // Returns true only once the invoice is actually stored on the server.
     async function trySave(){
-      try { await saveInvoiceToStorage(); }
+      try { await saveInvoiceToStorage(); return true; }
       catch(e){
         // Surface it — a save that quietly does nothing is how an invoice goes missing. The
         // common case here is a 409 from MANUAL mode: the number typed is already in use.
         console.warn('Skipping save:', e);
         showToast(e.message || 'Invoice could not be saved.', 'error');
+        return false;
       }
+    }
+
+    // Gate in front of every print path. A failed save used to be deliberately non-fatal:
+    // the toast appeared and the sheet printed anyway. That is how a customer ends up
+    // holding invoice #1678 while the last invoice in the database is #1676 — the number on
+    // the paper came from the on-screen preview, was never issued, and is handed straight
+    // back out to the next invoice. A printed invoice number has to exist in the books, so
+    // a failed save now stops the print unless the user knowingly overrides it.
+    async function saveBeforePrint(){
+      if (await trySave()) return true;
+      return confirm(
+        'This invoice was NOT saved.\n\n' +
+        'The number on it has not been issued and is recorded nowhere — the next invoice ' +
+        'you create will be given this same number.\n\n' +
+        'Print it anyway?'
+      );
     }
 
     // Shrinks a .sheet element to fit within one A4 print page if its natural content height
@@ -6005,7 +6055,7 @@ table.list-table tbody td {
     }
 
     async function printCopy(type){
-      await trySave();
+      if (!await saveBeforePrint()) return;
       const badge = ensureCopyLabel(type);
       const panel = document.getElementById('view-invoice');
       const sheet = document.getElementById('sheet');
@@ -6065,7 +6115,7 @@ table.list-table tbody td {
     // in this app already prints the main document directly, so this now matches that
     // proven-working pattern instead of being the one exception.
     async function printAllCopies(){
-      await trySave();
+      if (!await saveBeforePrint()) return;
 
       const copies = ['Original','Duplicate','Transport'];
       const container = document.getElementById('multiCopyPrint');
