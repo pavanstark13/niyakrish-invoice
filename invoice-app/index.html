@@ -1764,11 +1764,11 @@ table.list-table tbody td {
             <div class="field-row" style="flex-wrap:wrap;">
               <div style="flex:1 1 200px; min-width:200px;">
                 <label>Customer Phone</label>
-                <input id="custPhone" type="text"/>
+                <input id="custPhone" type="text" autocomplete="off"/>
               </div>
               <div style="flex:1 1 190px; min-width:190px;">
                 <label>GSTIN</label>
-                <input id="custGSTIN" type="text" style="width:100%;text-transform:uppercase;" oninput="validateGSTIN(this); lookupCustomerByGSTINInvoice();" placeholder="Customer GSTIN (optional)"/>
+                <input id="custGSTIN" type="text" style="width:100%;text-transform:uppercase;" autocomplete="off" oninput="validateGSTIN(this); lookupCustomerByGSTINInvoice();" placeholder="Customer GSTIN (optional)"/>
                 <!-- Status lives under the input, not inside the <label>. As label text it
                      wrapped the label to two lines the moment a lookup ran, which is what made
                      the GSTIN cell swell and swallow the phone field on a narrow screen. -->
@@ -1776,12 +1776,12 @@ table.list-table tbody td {
               </div>
             </div>
             <label style="margin-top:6px;">Customer Address</label>
-            <textarea id="custAddr"></textarea>
+            <textarea id="custAddr" autocomplete="off"></textarea>
             <label style="margin-top:6px;">Site Name &amp; Address</label>
             <select id="siteAddrSelect" class="no-print" onchange="handleSiteAddrSelectChange(this)" style="margin-bottom:4px; padding:4px; font-size:12px; width:100%;">
               <option value="">-- Select a known site or type new below --</option>
             </select>
-            <textarea id="siteAddr"></textarea>
+            <textarea id="siteAddr" autocomplete="off"></textarea>
           </div>
 
           <div class="right-box box">
@@ -1804,7 +1804,7 @@ table.list-table tbody td {
             <div class="field-row" style="margin-top:8px;">
               <div style="flex:1">
                 <label>Pincode</label>
-                <input id="pincode" type="text" maxlength="6" />
+                <input id="pincode" type="text" maxlength="6" autocomplete="off" />
               </div>
             </div>
           </div>
@@ -3842,7 +3842,7 @@ table.list-table tbody td {
       const id = document.getElementById('cust-id').value;
       const name = document.getElementById('cust-name').value.trim();
       const phone = document.getElementById('cust-phone').value.trim();
-      const gstin = document.getElementById('cust-gstin').value.trim();
+      const gstin = customerGstin(document.getElementById('cust-gstin').value.trim());
       const address = document.getElementById('cust-address').value.trim();
       const site = document.getElementById('cust-site').value.trim();
       const pincode = document.getElementById('cust-pincode').value.trim();
@@ -4016,7 +4016,7 @@ table.list-table tbody td {
       document.getElementById('cust-id').value = cust.id;
       document.getElementById('cust-name').value = cust.name;
       document.getElementById('cust-phone').value = cust.phone || '';
-      document.getElementById('cust-gstin').value = cust.gstin || '';
+      document.getElementById('cust-gstin').value = customerGstin(cust.gstin);
       document.getElementById('cust-address').value = cust.address || '';
       document.getElementById('cust-site').value = cust.site || '';
       document.getElementById('cust-pincode').value = cust.pincode || '';
@@ -4183,7 +4183,7 @@ table.list-table tbody td {
         activeClientPricing = c.pricing || [];
         document.getElementById('custName').value = c.name;
         document.getElementById('custPhone').value = c.phone || '';
-        document.getElementById('custGSTIN').value = c.gstin || '';
+        document.getElementById('custGSTIN').value = customerGstin(c.gstin);
         document.getElementById('custAddr').value = c.address || '';
         document.getElementById('siteAddr').value = c.site || '';
         document.getElementById('pincode').value = c.pincode || '';
@@ -5616,7 +5616,7 @@ table.list-table tbody td {
         customer: {
           name: document.getElementById('custName').value,
           phone: document.getElementById('custPhone').value,
-          gstin: document.getElementById('custGSTIN')?.value || '',
+          gstin: customerGstin(document.getElementById('custGSTIN')?.value),
           address: document.getElementById('custAddr').value,
           site: document.getElementById('siteAddr').value,
           pin: document.getElementById('pincode')?.value || ''
@@ -5715,7 +5715,7 @@ table.list-table tbody td {
       if (document.getElementById('tcsPct'))        document.getElementById('tcsPct').value = (inv.tcsPct ?? 0).toFixed(2);
       if (document.getElementById('invoiceNotes'))   document.getElementById('invoiceNotes').value  = inv.notes   || '';
       if (document.getElementById('invoiceRemarks')) document.getElementById('invoiceRemarks').value = inv.remarks || '';
-      if (document.getElementById('custGSTIN'))      document.getElementById('custGSTIN').value = inv.customer?.gstin || '';
+      if (document.getElementById('custGSTIN'))      document.getElementById('custGSTIN').value = customerGstin(inv.customer?.gstin);
 
       recalcAll();
     }
@@ -6566,6 +6566,24 @@ table.list-table tbody td {
     }
 
     // ======= GSTIN VALIDATOR =======
+    // The company can't be its own customer, so its own GSTIN must never sit in a customer
+    // GSTIN field. It got in there through the invoice builder's placeholder — which used the
+    // real company GSTIN as its example — and then spread on its own: a saved invoice carries
+    // whatever is in that field, autoSaveCustomerFromInvoice() copies it onto the customer
+    // record, and from then on every invoice for that customer autofills it again. Filtering
+    // both on the way into a field and on the way into the database breaks that loop, and
+    // leaves any GSTIN a customer legitimately has untouched.
+    function isOwnCompanyGstin(value) {
+      const v = String(value ?? '').replace(/\s/g, '').toUpperCase();
+      if (!v) return false;
+      const own = String(getCompanySettings().gstin || '').replace(/\s/g, '').toUpperCase();
+      return !!own && v === own;
+    }
+    // Wrap every read from, and write to, a customer GSTIN field with this.
+    function customerGstin(value) {
+      return isOwnCompanyGstin(value) ? '' : (value || '');
+    }
+
     function validateGSTIN(el) {
       const val = el.value.trim().toUpperCase();
       el.value = val;
@@ -6573,6 +6591,12 @@ table.list-table tbody td {
       const badge = document.getElementById('gstin-badge');
       if (!badge) return;
       if (!val) { badge.textContent = ''; return; }
+      // Say so rather than blanking the box mid-typing — the value is dropped at save time.
+      if (isOwnCompanyGstin(val)) {
+        badge.textContent = '⚠ This is your own GSTIN — leave blank for the customer';
+        badge.style.color = '#d97706';
+        return;
+      }
       if (pattern.test(val)) { badge.textContent = '✓ Valid'; badge.style.color = '#10b981'; }
       else                   { badge.textContent = '✗ Invalid'; badge.style.color = '#ef4444'; }
     }
@@ -6977,7 +7001,7 @@ table.list-table tbody td {
 
       const se=(id,v)=>{ const el=document.getElementById(id); if(el) el.value=v||''; };
       se('custName', q.customer.name); se('custPhone', q.customer.phone);
-      se('custGSTIN', q.customer.gstin); se('custAddr', q.customer.address);
+      se('custGSTIN', customerGstin(q.customer.gstin)); se('custAddr', q.customer.address);
       se('siteAddr', q.customer.site);
       showToast('✓ Quote data copied to Invoice Builder.','success');
     }
