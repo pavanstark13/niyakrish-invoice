@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS invoices (
 );
 CREATE INDEX IF NOT EXISTS invoices_customer_idx ON invoices (customer_id);
 CREATE INDEX IF NOT EXISTS invoices_date_idx ON invoices (invoice_date);
+-- Why an invoice was allowed to bill a rate other than the customer's agreed one. Empty on
+-- every invoice that billed the catalog rate; required (and enforced in api/invoices.js)
+-- the moment any row goes off-catalog.
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS rate_override_reason text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS invoice_rows (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -101,6 +105,11 @@ CREATE TABLE IF NOT EXISTS invoice_rows (
   sgst_pct   numeric(5,2) NOT NULL DEFAULT 9
 );
 CREATE INDEX IF NOT EXISTS invoice_rows_invoice_idx ON invoice_rows (invoice_id);
+-- The customer's agreed rate for this grade at the time the row was saved, recorded next to
+-- the rate actually billed. NULL means the catalog did not price that grade at all. Keeping
+-- both makes "which invoices were billed off-catalog, and by how much" a plain query instead
+-- of a reconstruction — the rate catalog itself only ever holds today's rate.
+ALTER TABLE invoice_rows ADD COLUMN IF NOT EXISTS catalog_rate numeric(12,2);
 
 -- ======= PAYMENTS =======
 CREATE TABLE IF NOT EXISTS payments (

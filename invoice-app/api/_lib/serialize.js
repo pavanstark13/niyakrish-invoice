@@ -29,6 +29,10 @@ export function invoiceRowToJson(inv, rows) {
       disc_pct: Number(r.disc_pct),
       cgst_pct: Number(r.cgst_pct),
       sgst_pct: Number(r.sgst_pct),
+      // The customer's agreed rate when this row was saved; null when the catalog did not
+      // price that grade. Sent so the builder can show an old invoice's rows as billed
+      // off-catalog without having to guess from today's catalog, which may have moved on.
+      catalogRate: r.catalog_rate == null ? null : Number(r.catalog_rate),
     })),
     totals: {
       subTotal: Number(inv.sub_total),
@@ -41,6 +45,7 @@ export function invoiceRowToJson(inv, rows) {
     paidAmount: Number(inv.paid_amount),
     status: inv.status,
     remarks: inv.remarks,
+    rateOverrideReason: inv.rate_override_reason || '',
   };
 }
 

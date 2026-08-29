@@ -459,6 +459,21 @@
       animation: green-glow 1.2s ease-out;
     }
 
+    /* ── RATE PROTECTION ── */
+    /* The rate cell holds the input plus a small lock toggle. The lock is .no-print, so the
+       printed invoice is byte-for-byte what it always was. */
+    .rate-cell { display:flex; align-items:center; gap:3px; }
+    .rate-cell .item-rate { flex:1 1 auto; min-width:0; }
+    .rate-lock {
+      flex:0 0 auto; border:none; background:transparent; cursor:pointer;
+      font-size:12px; line-height:1; padding:1px 2px; border-radius:3px;
+    }
+    .rate-lock:hover { background:rgba(0,0,0,.07); }
+    /* A locked rate should not look like an ordinary editable box, or the lock is invisible
+       until someone tries to type into it and wonders why nothing happens. */
+    input.item-rate[readonly] { background:#f1f5f9; color:#475569; cursor:not-allowed; }
+    input.item-rate.rate-off-catalog { background:#fef2f2; color:#b91c1c; font-weight:700; }
+
     /* ── ORIGINAL GATE PASS STYLE EMBED ── */
     .gp-wrapper {
       max-width: 1000px;
@@ -1756,7 +1771,7 @@ table.list-table tbody td {
         <div class="field-row">
           <div class="left-box box">
             <label>Customer Name</label>
-            <input id="custName" type="text" list="customer-names-list" autocomplete="off" placeholder="Start typing to search saved customers…"/>
+            <input id="custName" type="text" list="customer-names-list" autocomplete="off" placeholder="Start typing to search saved customers…" oninput="handleCustNameInput()"/>
             <datalist id="customer-names-list"></datalist>
             <!-- Wraps to two full-width rows on a phone. With fixed 220px/150px widths and
                  the row's default nowrap, both boxes were force-shrunk instead (GSTIN down to
@@ -1781,7 +1796,10 @@ table.list-table tbody td {
             <select id="siteAddrSelect" class="no-print" onchange="handleSiteAddrSelectChange(this)" style="margin-bottom:4px; padding:4px; font-size:12px; width:100%;">
               <option value="">-- Select a known site or type new below --</option>
             </select>
-            <textarea id="siteAddr" autocomplete="off"></textarea>
+            <!-- Typing a site by hand has to re-run the rate check the same way picking one
+                 from the dropdown does: the agreed rate can differ per site, so the site is
+                 half of the key the catalog is looked up by. -->
+            <textarea id="siteAddr" autocomplete="off" oninput="applyRateLocks(); recalcAllDebounced();"></textarea>
           </div>
 
           <div class="right-box box">
@@ -1829,7 +1847,7 @@ table.list-table tbody td {
               <td class="no-print" style="text-align:center"><input type="checkbox" class="row-select"/></td>
               <td><input class="item-grade" value="M30" oninput="handleGradeInputChange(this)"/></td>
               <td><input class="item-qty" type="number" step="0.01" value="0.00"/></td>
-              <td><input class="item-rate" type="number" step="0.01" value="0.00"/></td>
+              <td class="rate-cell"><input class="item-rate" type="number" step="0.01" value="0.00"/><button type="button" class="rate-lock no-print" style="display:none;" onclick="toggleRateLock(this)">🔒</button></td>
               <td><input class="item-disc" type="number" step="0.01" value="0.00" min="0" max="100"/></td>
               <td class="rightcell item-gross">0.00</td>
               <td><input class="item-cgst" type="number" step="0.01" value="9.00"/></td>
@@ -1837,6 +1855,21 @@ table.list-table tbody td {
             </tr>
           </tbody>
         </table>
+
+        <!-- Rate check. Hidden whenever every line is on the customer's agreed rate, which is
+             the normal case — it only appears when there is something to decide. -->
+        <div class="no-print" id="rate-warning" style="display:none; margin-top:8px; border-radius:8px; padding:10px; font-size:12px;">
+          <div id="rate-warning-lines"></div>
+          <div id="rate-override-box" style="display:none; margin-top:8px; padding-top:8px; border-top:1px solid rgba(0,0,0,.12);">
+            <label style="display:flex; align-items:flex-start; gap:6px; font-weight:700; cursor:pointer;">
+              <input type="checkbox" id="rate-override-ok" onchange="renderRateWarnings()" style="margin-top:2px;">
+              <span>This is an approved one-time rate for this invoice only — it does not change the customer's agreed rate.</span>
+            </label>
+            <input type="text" id="rate-override-reason" placeholder="Reason (required) — e.g. site rate agreed with owner on call, 12 Aug"
+                   oninput="renderRateWarnings()"
+                   style="margin-top:6px; width:100%; padding:6px; font-size:12px; border:1px solid #d1d5db; border-radius:5px;">
+          </div>
+        </div>
 
         <!-- Totals -->
         <div class="bottom-grid">
@@ -3260,6 +3293,10 @@ table.list-table tbody td {
       INVOICE_SEQ_FLOOR:   779,
       TOAST_DURATION_MS:   3500,
       RECALC_DEBOUNCE_MS:  60,
+      // How stale the cached customer list is allowed to get before a tab returning to the
+      // foreground re-fetches it. Rates live in that cache; a tab open since morning was
+      // autofilling the morning's rates all day.
+      CUSTOMER_REFRESH_MS: 60000,
     });
 
     // Returns true only when the dashboard panel is visible — guards expensive re-renders.
@@ -4168,14 +4205,25 @@ table.list-table tbody td {
       }
     }
 
-    function handleClientAutofill(id, target) {
+    async function handleClientAutofill(id, target) {
       if(!id) {
         if(target === 'invoice') {
           activeClientPricing = [];
+          applyRateLocks();
+          renderRateWarnings();
           document.getElementById('invoice-balance-warning').style.display = 'none';
         }
         return;
       }
+
+      // Re-read the customer from the server before billing them. _cache.customers was filled
+      // once at sign-in and never refreshed, so a tab left open since the morning autofilled
+      // the morning's rates for the rest of the day — and, back when saving wrote the cached
+      // pricing array back, deleted whatever correction had been made in the meantime. On a
+      // failed fetch this falls through to the cache: an offline tab billing yesterday's rate
+      // is worse than nothing, but not being able to raise an invoice at all is worse still.
+      try { await refreshCustomers(); } catch { /* keep going with the cache */ }
+
       const c = getStoredCustomers().find(x => x.id === id);
       if(!c) return;
 
@@ -4207,6 +4255,7 @@ table.list-table tbody td {
           warnBanner.style.display = 'none';
         }
 
+        applyRateLocks();
         recalcAll();
         showToast('✓ Client details loaded into Invoice', 'success');
       } else if(target === 'gp') {
@@ -4257,31 +4306,67 @@ table.list-table tbody td {
       // Site just changed — re-run rate autofill for every row already filled in, so a
       // site-specific rate takes effect immediately instead of only on the next grade edit.
       document.querySelectorAll('.item-grade').forEach(handleGradeInputChange);
+      applyRateLocks();
+      recalcAll();
+    }
+
+    function currentSite() { return document.getElementById('siteAddr')?.value || ''; }
+
+    // The customer can be set two ways: picked from the dropdown, or typed straight into the
+    // name box (the datalist makes that the faster route for someone who knows the name). Only
+    // the dropdown loaded the rate catalog, so a typed name left the builder with no rates to
+    // check against and no lock on the rate boxes. The server rejects a wrong rate either way,
+    // but being told at save time — after the sheet is filled in — is not the same as the box
+    // simply being locked to the right number from the start.
+    function handleCustNameInput() {
+      const typed = (document.getElementById('custName')?.value || '').trim();
+      const match = typed ? getStoredCustomers().find(c => _nameMatch(c.name, typed)) : null;
+      const nextPricing = match?.pricing || [];
+      // Runs on every keystroke, so do nothing while the typed name still resolves to the same
+      // customer — including the long stretch where it resolves to nobody and both lists are
+      // empty, which is most of the typing.
+      if (nextPricing === activeClientPricing) return;
+      if (!nextPricing.length && !activeClientPricing.length) return;
+      activeClientPricing = nextPricing;
+      if (match) populateSiteAddrOptions(match.name);
+      applyRateLocks();
+      recalcAllDebounced();
+    }
+
+    // The customer's agreed catalog entry for a grade at a site, or null when the catalog
+    // doesn't price that grade at all.
+    //
+    // A customer can have several rates for the same grade — one per site, plus optionally a
+    // blank-site default. Prefer the site currently on the invoice; fall back to the default
+    // that applies everywhere; fall back to whatever's left, so a customer with only the old
+    // flat per-grade rate still matches exactly as before. api/_lib/pricing.js applies the
+    // identical rule server-side when it checks what was billed — keep the two in step.
+    function findCatalogPricing(grade, site) {
+      const g = (grade || '').trim().toLowerCase();
+      if (!g || !activeClientPricing.length) return null;
+      const candidates = activeClientPricing.filter(p => (p.grade || '').trim().toLowerCase() === g);
+      if (!candidates.length) return null;
+      const s = (site || '').trim().toLowerCase();
+      return (s && candidates.find(p => (p.site || '').trim().toLowerCase() === s)) ||
+             candidates.find(p => !(p.site || '').trim()) ||
+             candidates[0] ||
+             null;
     }
 
     // Adaptive pricing: trigger HSN and Rate Autofill when Grade changes
     function handleGradeInputChange(el) {
-      if(!el || activeClientPricing.length === 0) return;
-      const gradeVal = el.value.trim().toLowerCase();
-      const candidates = activeClientPricing.filter(p => p.grade.trim().toLowerCase() === gradeVal);
-      if(!candidates.length) return;
-
-      // A customer can have several rates for the same grade — one per site, plus optionally
-      // a blank-site default. Prefer whatever's typed into the site address field right now;
-      // fall back to the default (blank-site) rate; fall back to whatever's left so a customer
-      // with only the old flat per-grade rate still autofills exactly as before.
-      const siteVal = (document.getElementById('siteAddr')?.value || '').trim().toLowerCase();
-      const match =
-        (siteVal && candidates.find(p => (p.site || '').trim().toLowerCase() === siteVal)) ||
-        candidates.find(p => !(p.site || '').trim()) ||
-        candidates[0];
-
+      if(!el) return;
       const tr = el.closest('tr');
+      // The grade drives whether this row's rate is locked at all, so the lock has to be
+      // re-evaluated even when nothing is priced — otherwise switching a row from a catalogued
+      // grade to an uncatalogued one would leave the box stuck read-only.
+      if (tr) { tr.dataset.rateUnlocked = ''; applyRateLock(tr); }
+      const match = findCatalogPricing(el.value, currentSite());
+      if(!match) { renderRateWarnings(); return; }
       if(!tr) return;
 
-      const rateInput = tr.querySelector('.item-qty');
       const rateValInput = tr.querySelector('.item-rate');
-      
+
       if(rateValInput) {
         rateValInput.value = match.rate;
         rateValInput.classList.add('autofilled-highlight');
@@ -4298,6 +4383,183 @@ table.list-table tbody td {
       if (prodNameInput) { prodNameInput.value = match.productName; prodNameInput.classList.add('autofilled-highlight'); setTimeout(() => prodNameInput.classList.remove('autofilled-highlight'), 1200); }
 
       recalcAll();
+    }
+
+    // ======= RATE PROTECTION =======
+    // Every wrong rate that reached a customer got there the same way: somebody typed over an
+    // autofilled number without noticing. So the rate box is read-only whenever the catalog
+    // has an agreed rate for that grade. Unlocking is one click and applies to that row only;
+    // it puts the row into override mode, which the panel under the table makes visible and
+    // api/invoices.js makes the person justify before the invoice will save.
+    //
+    // A grade the catalog doesn't price is left freely editable — there is no agreed rate to
+    // protect there, and blocking it would only stop new work getting billed.
+    function applyRateLock(tr) {
+      if (!tr) return;
+      const rateEl = tr.querySelector('.item-rate');
+      const lockEl = tr.querySelector('.rate-lock');
+      if (!rateEl || !lockEl) return;
+
+      const priced = findCatalogPricing(tr.querySelector('.item-grade')?.value, currentSite());
+      if (!priced) {
+        rateEl.readOnly = false;
+        lockEl.style.display = 'none';
+        tr.dataset.rateUnlocked = '';
+        return;
+      }
+
+      const unlocked = tr.dataset.rateUnlocked === '1';
+      lockEl.style.display = '';
+      rateEl.readOnly = !unlocked;
+      lockEl.textContent = unlocked ? '\u270F\uFE0F' : '\uD83D\uDD12';
+      lockEl.title = unlocked
+        ? `Billing a rate other than the agreed \u20B9${formatNum(priced.rate)} \u2014 click to put the agreed rate back`
+        : `Locked to this customer's agreed rate, \u20B9${formatNum(priced.rate)} \u2014 click to bill something else`;
+    }
+
+    function applyRateLocks() {
+      document.querySelectorAll('#itemsBody tr').forEach(applyRateLock);
+    }
+
+    function toggleRateLock(btn) {
+      const tr = btn.closest('tr');
+      if (!tr) return;
+      if (tr.dataset.rateUnlocked === '1') {
+        // Re-locking puts the agreed rate back rather than keeping whatever was typed while the
+        // row was open. Otherwise "I didn't mean to change that" leaves the wrong number behind
+        // in a box that now looks safely locked.
+        tr.dataset.rateUnlocked = '';
+        const priced = findCatalogPricing(tr.querySelector('.item-grade')?.value, currentSite());
+        const rateEl = tr.querySelector('.item-rate');
+        if (priced && rateEl) rateEl.value = Number(priced.rate).toFixed(2);
+      } else {
+        tr.dataset.rateUnlocked = '1';
+      }
+      applyRateLock(tr);
+      recalcAll();
+      if (tr.dataset.rateUnlocked === '1') tr.querySelector('.item-rate')?.focus();
+    }
+
+    // Clears the one-time-rate approval. Called whenever the builder switches to a different
+    // invoice, so an approval given for one invoice can't ride along to the next one.
+    function resetRateOverrideUI() {
+      const ok = document.getElementById('rate-override-ok');
+      const why = document.getElementById('rate-override-reason');
+      if (ok) ok.checked = false;
+      if (why) why.value = '';
+    }
+
+    // Compares what is typed against the catalog and reports it under the items table. Runs
+    // from recalcAll(), so it tracks every keystroke rather than only appearing at save time —
+    // the point is to catch a wrong rate before the invoice is printed and handed over.
+    function renderRateWarnings() {
+      const panel = document.getElementById('rate-warning');
+      const linesEl = document.getElementById('rate-warning-lines');
+      const overrideBox = document.getElementById('rate-override-box');
+      if (!panel || !linesEl || !overrideBox) return;
+
+      const site = currentSite();
+      const off = [];      // billed at something other than the agreed rate
+      const unpriced = []; // a real line, but this customer has no agreed rate for it yet
+
+      document.querySelectorAll('#itemsBody tr').forEach((tr, i) => {
+        const rateEl = tr.querySelector('.item-rate');
+        const grade = (tr.querySelector('.item-grade')?.value || '').trim();
+        const rate = toNumber(rateEl?.value);
+        rateEl?.classList.remove('rate-off-catalog');
+        if (!grade || rate <= 0) return;
+
+        const priced = findCatalogPricing(grade, site);
+        if (!priced) {
+          // Only worth mentioning once we know which customer this is — on a blank builder
+          // every row is "unpriced" and saying so would be noise.
+          if (activeClientPricing.length) unpriced.push({ index: i, grade, rate });
+          return;
+        }
+        // numeric(12,2) on both sides — under half a paisa is the same rate, not an override.
+        if (Math.abs(rate - Number(priced.rate)) > 0.005) {
+          rateEl?.classList.add('rate-off-catalog');
+          off.push({ index: i, grade, rate, agreed: Number(priced.rate) });
+        }
+      });
+
+      if (!off.length && !unpriced.length) { panel.style.display = 'none'; return; }
+
+      const html = [];
+      if (off.length) {
+        html.push(`<div style="font-weight:800; margin-bottom:4px;">\u26A0\uFE0F ${off.length === 1 ? 'This rate does' : 'These rates do'} not match the customer's agreed rate</div>`);
+        off.forEach(o => {
+          const diff = o.rate - o.agreed;
+          const pct = o.agreed ? (diff / o.agreed) * 100 : 0;
+          html.push(
+            `<div style="margin:2px 0;">\u2022 <b>${escapeHtml(o.grade)}</b> \u2014 agreed <b>\u20B9${formatNum(o.agreed)}</b>, ` +
+            `you have <b>\u20B9${formatNum(o.rate)}</b> (${diff > 0 ? '+' : '\u2212'}\u20B9${formatNum(Math.abs(diff))}, ${pct > 0 ? '+' : '\u2212'}${Math.abs(pct).toFixed(1)}%)</div>`
+          );
+        });
+      }
+      unpriced.forEach(u => {
+        html.push(
+          `<div style="margin:2px 0;">\u2022 <b>${escapeHtml(u.grade)}</b> has no agreed rate on file for this customer` +
+          `${site ? ' at ' + escapeHtml(site) : ''}. ` +
+          `<button type="button" class="no-print" onclick="saveRowRateToCatalog(${u.index})" ` +
+          `style="padding:2px 7px; font-size:11px; font-weight:700; background:#0f766e; color:#fff; border:none; border-radius:4px; cursor:pointer;">` +
+          `Add \u20B9${formatNum(u.rate)} to the catalog</button></div>`
+        );
+      });
+
+      // Red only when a rate contradicts an agreement. An unpriced grade is amber: it is
+      // information, not a mistake, and it never blocks the save.
+      const bad = off.length > 0;
+      panel.style.background = bad ? '#fef2f2' : '#fffbeb';
+      panel.style.border = `1px solid ${bad ? '#fecaca' : '#fef3c7'}`;
+      panel.style.color = bad ? '#b91c1c' : '#b45309';
+      linesEl.innerHTML = html.join('');
+      overrideBox.style.display = bad ? 'block' : 'none';
+      panel.style.display = 'block';
+
+      if (bad) {
+        // Mirror the server's rule (guardRates in api/invoices.js) so the requirement is
+        // visible here rather than arriving as a rejected save once the sheet is filled in.
+        const ok = document.getElementById('rate-override-ok');
+        const why = document.getElementById('rate-override-reason');
+        if (why) why.style.borderColor = (ok?.checked && why.value.trim().length < 3) ? '#dc2626' : '#d1d5db';
+      }
+    }
+
+    // Writes one billed rate into the customer's rate catalog. This is the only path from the
+    // invoice builder into the catalog and it takes a deliberate click — the catalog used to be
+    // rewritten on every single save, silently, which is what made one typo permanent.
+    async function saveRowRateToCatalog(rowIndex) {
+      const tr = document.querySelectorAll('#itemsBody tr')[rowIndex];
+      if (!tr) return;
+      const grade = (tr.querySelector('.item-grade')?.value || '').trim();
+      const rate = toNumber(tr.querySelector('.item-rate')?.value);
+      const site = currentSite().trim();
+      const custName = (document.getElementById('custName')?.value || '').trim();
+      if (!grade || rate <= 0 || !custName) { showToast('\u26A0\uFE0F Need a customer, a grade and a rate first', 'error'); return; }
+
+      try {
+        // Re-read first: the update below replaces the customer's whole pricing list, so it has
+        // to be built on what the server holds now, not on a cache loaded at sign-in.
+        await refreshCustomers();
+        const c = getStoredCustomers().find(x => _nameMatch(x.name, custName));
+        if (!c) { showToast('Save the customer first, then add the rate', 'error'); return; }
+
+        const pricing = (c.pricing || []).slice();
+        pricing.push({
+          grade, rate, site,
+          productName: document.getElementById('productName')?.value || APP.DEFAULT_PRODUCT,
+          hsnCode: document.getElementById('hsnCode')?.value || APP.DEFAULT_HSN_CODE,
+          hsnDesc: document.getElementById('hsnDesc')?.value || APP.DEFAULT_HSN_DESC,
+        });
+        upsertCustomerInCache(await Api.customers.update(c.id, { ...c, pricing }));
+        activeClientPricing = getStoredCustomers().find(x => x.id === c.id)?.pricing || [];
+        applyRateLocks();
+        recalcAll();
+        showToast(`\u2713 \u20B9${formatNum(rate)} saved as the agreed rate for ${grade}`, 'success');
+      } catch (e) {
+        showToast(e.message || 'Could not update the rate catalog.', 'error');
+      }
     }
 
     // ======= RECORD PAYMENTS & SMART INVOICE LINKAGE =======
@@ -5355,32 +5617,21 @@ table.list-table tbody td {
 
       const exists = getStoredCustomers().find(c => _nameMatch(c.name, custName));
       if (exists) {
-        const pricing = (exists.pricing || []).slice();
-        let updated = false;
-        (inv.rows || []).forEach(row => {
-          if (!row.grade || row.rate <= 0) return;
-          const rIdx = pricing.findIndex(p =>
-            p.grade.toLowerCase() === row.grade.toLowerCase() &&
-            (p.site || '').toLowerCase() === site.toLowerCase()
-          );
-          const item = {
-            grade: row.grade,
-            rate: row.rate,
-            productName: inv.product?.productName || 'Ready Mix Concrete',
-            hsnCode: inv.product?.hsnCode || '38245010',
-            hsnDesc: inv.product?.hsnDesc || 'READY MIX CONCRETE',
-            site,
-          };
-          if (rIdx >= 0) { pricing[rIdx] = item; updated = true; }
-          else { pricing.push(item); updated = true; }
-        });
-        if (updated) {
-          // Patch the one customer from the response rather than re-listing all of them —
-          // this ran on every single invoice save, so it was a whole extra round trip (and a
-          // full customers+pricing join) per save.
-          upsertCustomerInCache(await Api.customers.update(exists.id, { ...exists, pricing }));
-          loadAutofills();
-        }
+        // Deliberately does not touch exists.pricing.
+        //
+        // This used to copy every billed rate back into the customer's rate catalog, which
+        // meant the catalog was not a record of anything agreed — it was a copy of whatever
+        // was typed on the most recent invoice. One mistyped digit became that customer's
+        // standing rate; a one-off discount became permanent; and re-saving an old invoice
+        // pushed months-old rates back over the current ones. That last one needed no
+        // intent at all: opening the invoice list and printing both flush a save of the
+        // loaded invoice (viewInvoices / saveBeforePrint), so a reprint was enough to undo a
+        // rate correction made that morning.
+        //
+        // Rates now change in exactly two places, both of them deliberate: the Pricing
+        // Catalog on the Customers tab, and the "Add to the catalog" button in the builder's
+        // rate panel. A rate that differs from the catalog stays on that one invoice and has
+        // to be justified (see guardRates in api/invoices.js).
         return false;
       }
 
@@ -5429,7 +5680,7 @@ table.list-table tbody td {
         <td class="no-print" style="text-align:center"><input type="checkbox" class="row-select"/></td>
         <td><input class="item-grade" value="M30" oninput="handleGradeInputChange(this)"/></td>
         <td><input class="item-qty" type="number" step="0.01" value="0.00"/></td>
-        <td><input class="item-rate" type="number" step="0.01" value="0.00"/></td>
+        <td class="rate-cell"><input class="item-rate" type="number" step="0.01" value="0.00"/><button type="button" class="rate-lock no-print" style="display:none;" onclick="toggleRateLock(this)">🔒</button></td>
         <td><input class="item-disc" type="number" step="0.01" value="0.00" min="0" max="100"/></td>
         <td class="rightcell item-gross">0.00</td>
         <td><input class="item-cgst" type="number" step="0.01" value="9.00"/></td>
@@ -5437,6 +5688,8 @@ table.list-table tbody td {
       `;
       tbody.appendChild(tr);
       setupRowListeners(tr);
+      applyRateLock(tr);
+      renderRateWarnings();
     }
     function removeSelected(){
       document.querySelectorAll('#itemsBody tr').forEach(r=>{
@@ -5581,6 +5834,10 @@ table.list-table tbody td {
       if (tcsAmountEl) tcsAmountEl.textContent = formatNum(tcsAmt);
       if (netAmountEl) netAmountEl.textContent = formatNum(net);
       if (wordsEl)     wordsEl.textContent     = numberToWords(net);
+
+      // Rate check rides along with the totals: recalcAll runs on every edit to the items
+      // table, which is exactly when a wrong rate should become visible.
+      renderRateWarnings();
     }
 
     // ======= Serialize/Load =======
@@ -5641,6 +5898,13 @@ table.list-table tbody td {
         remarks: document.getElementById('invoiceRemarks')?.value || '',
         paidAmount: 0,
         status: 'Unpaid',
+        // Whether the person saving has taken responsibility for any rate that differs from
+        // the customer's agreed one. The server re-checks the rates itself and rejects the
+        // save when a difference is not covered here — this flag is a claim, not a decision.
+        rateOverride: {
+          approved: !!document.getElementById('rate-override-ok')?.checked,
+          reason: (document.getElementById('rate-override-reason')?.value || '').trim(),
+        },
         rows
       };
       return data;
@@ -5701,7 +5965,7 @@ table.list-table tbody td {
           <td class="no-print" style="text-align:center"><input type="checkbox" class="row-select"/></td>
           <td><input class="item-grade" value="${escapeHtml(row.grade??'M30')}" oninput="handleGradeInputChange(this)"/></td>
           <td><input class="item-qty" type="number" step="0.01" value="${(row.qty??0).toFixed(2)}"/></td>
-          <td><input class="item-rate" type="number" step="0.01" value="${(row.rate??0).toFixed(2)}"/></td>
+          <td class="rate-cell"><input class="item-rate" type="number" step="0.01" value="${(row.rate??0).toFixed(2)}"/><button type="button" class="rate-lock no-print" style="display:none;" onclick="toggleRateLock(this)">🔒</button></td>
           <td><input class="item-disc" type="number" step="0.01" value="${(row.disc_pct??0).toFixed(2)}" min="0" max="100"/></td>
           <td class="rightcell item-gross">0.00</td>
           <td><input class="item-cgst" type="number" step="0.01" value="${(row.cgst_pct??9).toFixed(2)}"/></td>
@@ -5710,6 +5974,13 @@ table.list-table tbody td {
         tbody.appendChild(tr);
         setupRowListeners(tr);
       });
+
+      // A different invoice is now open, so any one-time-rate approval given for the previous
+      // one is void. Rows load locked; the rate panel then reports anything that no longer
+      // matches today's catalog, which on an old invoice is information rather than a problem —
+      // the server only holds a row to the current catalog if this edit actually changes it.
+      resetRateOverrideUI();
+      applyRateLocks();
 
       // Restore extended fields
       if (document.getElementById('tcsPct'))        document.getElementById('tcsPct').value = (inv.tcsPct ?? 0).toFixed(2);
@@ -7307,6 +7578,26 @@ table.list-table tbody td {
       recalcAll();
       buildRows();
       wireFields();
+
+      // Customers (and therefore rates) were fetched once, at sign-in. A tab left open all day
+      // drifted further from the truth every hour. Re-fetch when the tab comes back to the
+      // foreground, throttled so alt-tabbing doesn't hammer the API.
+      let _lastCustomerRefresh = Date.now();
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState !== 'visible') return;
+        if (Date.now() - _lastCustomerRefresh < APP.CUSTOMER_REFRESH_MS) return;
+        _lastCustomerRefresh = Date.now();
+        try {
+          await refreshCustomers();
+          loadAutofills();
+          const openId = document.getElementById('invoice-client-autofill')?.value;
+          if (openId) {
+            activeClientPricing = getStoredCustomers().find(c => c.id === openId)?.pricing || [];
+            applyRateLocks();
+            recalcAll();
+          }
+        } catch { /* a failed background refresh must not disturb whatever is on screen */ }
+      });
 
       const payDateInput = document.getElementById('pay-date');
       if (payDateInput) payDateInput.value = new Date().toISOString().split('T')[0];
