@@ -14,6 +14,9 @@ import bcrypt from 'bcryptjs';
 import { query, withTransaction } from './_lib/db.js';
 import { batchInsert } from './_lib/batch.js';
 
+// Kept deliberately in step with schema.sql, which is the readable copy with the reasoning in
+// it. This one is what init-schema actually executes, so a column added to schema.sql and not
+// to this string simply never reaches a database set up through the endpoint. Change both.
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS auth_credentials (
   id            int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -90,6 +93,7 @@ CREATE TABLE IF NOT EXISTS invoices (
 );
 CREATE INDEX IF NOT EXISTS invoices_customer_idx ON invoices (customer_id);
 CREATE INDEX IF NOT EXISTS invoices_date_idx ON invoices (invoice_date);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS rate_override_reason text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS invoice_rows (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -103,6 +107,7 @@ CREATE TABLE IF NOT EXISTS invoice_rows (
   sgst_pct   numeric(5,2) NOT NULL DEFAULT 9
 );
 CREATE INDEX IF NOT EXISTS invoice_rows_invoice_idx ON invoice_rows (invoice_id);
+ALTER TABLE invoice_rows ADD COLUMN IF NOT EXISTS catalog_rate numeric(12,2);
 
 CREATE TABLE IF NOT EXISTS payments (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
