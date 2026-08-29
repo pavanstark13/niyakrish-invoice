@@ -62,6 +62,21 @@ CREATE TABLE IF NOT EXISTS customer_pricing (
 ALTER TABLE customer_pricing ADD COLUMN IF NOT EXISTS site text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS customer_pricing_customer_idx ON customer_pricing (customer_id);
 
+CREATE TABLE IF NOT EXISTS customer_pricing_history (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_id   uuid REFERENCES customers(id) ON DELETE SET NULL,
+  customer_name text NOT NULL DEFAULT '',
+  grade         text NOT NULL DEFAULT '',
+  site          text NOT NULL DEFAULT '',
+  action        text NOT NULL DEFAULT 'changed',
+  old_rate      numeric(12,2),
+  new_rate      numeric(12,2),
+  source        text NOT NULL DEFAULT '',
+  changed_by    text NOT NULL DEFAULT '',
+  changed_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS customer_pricing_history_customer_idx ON customer_pricing_history (customer_id, changed_at DESC);
+
 CREATE TABLE IF NOT EXISTS invoices (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   invoice_no     text UNIQUE NOT NULL,

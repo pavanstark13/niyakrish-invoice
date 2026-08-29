@@ -2167,6 +2167,33 @@ table.list-table tbody td {
                 </tbody>
               </table>
             </div>
+
+            <!-- Rate change history. Collapsed by default and fetched only when opened — it is
+                 the answer to a question ("who changed this, and what was it before?"), not
+                 something needed on screen every time a customer is opened. -->
+            <div style="margin-top:12px; border-top:1px solid #e2e8f0; padding-top:10px;">
+              <button class="btn" id="rate-history-toggle" style="padding:5px 10px; font-size:11px;" onclick="toggleRateHistory()">
+                🕘 Show rate change history
+              </button>
+              <div id="rate-history-panel" style="display:none; margin-top:8px;">
+                <div class="table-container" style="max-height:220px;">
+                  <table style="width:100%; border-collapse:collapse; font-size:11px;" class="data-table">
+                    <thead>
+                      <tr style="background:#f1f5f9;">
+                        <th style="padding:4px;">When</th>
+                        <th style="padding:4px;">Grade / Site</th>
+                        <th style="padding:4px;">Change</th>
+                        <th style="padding:4px;">By</th>
+                        <th style="padding:4px;">Where from</th>
+                      </tr>
+                    </thead>
+                    <tbody id="rate-history-tbody">
+                      <!-- Loaded via JS -->
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -4061,6 +4088,10 @@ table.list-table tbody td {
       // Reveal Pricing Manager
       document.getElementById('pricing-manager-card').style.display = 'block';
       renderCustomerCustomRatesTable(cust.id);
+      // A different customer is now open, so whatever trail was on screen belongs to someone
+      // else. Collapse it rather than leaving the previous customer's history under this one's
+      // rates, which is exactly the kind of thing that gets read as fact.
+      hideRateHistory();
     }
 
     async function deleteCustomer(id) {
@@ -4083,6 +4114,7 @@ table.list-table tbody td {
       document.getElementById('customer-form').reset();
       document.getElementById('pricing-manager-card').style.display = 'none';
       document.getElementById('cust-pricing-list-tbody').innerHTML = '';
+      hideRateHistory();
       _setGSTINStatus('cust-gstin-status', '', '#6b7280');
     }
 
@@ -4116,6 +4148,90 @@ table.list-table tbody td {
       `).join('');
     }
 
+    // ======= RATE CHANGE HISTORY =======
+    // customer_pricing holds only today's rate. Everything a rate used to be lives in
+    // customer_pricing_history, written by api/customers.js inside the same transaction that
+    // changes the rate — so this list cannot disagree with the catalog above it.
+    function hideRateHistory() {
+      const panel = document.getElementById('rate-history-panel');
+      const btn = document.getElementById('rate-history-toggle');
+      const tbody = document.getElementById('rate-history-tbody');
+      if (panel) panel.style.display = 'none';
+      if (btn) btn.textContent = '\uD83D\uDD58 Show rate change history';
+      if (tbody) tbody.innerHTML = '';
+    }
+
+    async function toggleRateHistory() {
+      const panel = document.getElementById('rate-history-panel');
+      const btn = document.getElementById('rate-history-toggle');
+      if (!panel || !btn) return;
+      if (panel.style.display !== 'none') { hideRateHistory(); return; }
+
+      const custId = document.getElementById('cust-id')?.value;
+      if (!custId) { showToast('Open a customer first', 'error'); return; }
+
+      panel.style.display = 'block';
+      btn.textContent = '\uD83D\uDD58 Hide rate change history';
+      await loadRateHistory(custId);
+    }
+
+    async function loadRateHistory(custId) {
+      const tbody = document.getElementById('rate-history-tbody');
+      if (!tbody) return;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:10px; color:var(--text-muted);">Loading…</td></tr>`;
+      try {
+        renderRateHistoryTable(await Api.customers.pricingHistory(custId));
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:10px; color:#b91c1c;">${escapeHtml(e.message || 'Could not load the history.')}</td></tr>`;
+      }
+    }
+
+    function renderRateHistoryTable(entries) {
+      const tbody = document.getElementById('rate-history-tbody');
+      if (!tbody) return;
+      if (!entries.length) {
+        // Says "since the trail started" rather than "never changed": rows written before this
+        // was added simply do not exist, and claiming a rate has never moved on the strength of
+        // an empty table would be a lie the data cannot support.
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:10px; color:var(--text-muted);">No rate changes recorded for this customer since the history started.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = entries.map(e => {
+        const when = new Date(e.changedAt);
+        const whenText = isNaN(when) ? escapeHtml(String(e.changedAt)) :
+          when.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+        let change, colour;
+        if (e.action === 'added') {
+          change = `set to <b>\u20B9${formatNum(e.newRate)}</b>`; colour = '#0f766e';
+        } else if (e.action === 'removed') {
+          change = `removed (was <b>\u20B9${formatNum(e.oldRate)}</b>)`; colour = '#b91c1c';
+        } else {
+          const up = Number(e.newRate) > Number(e.oldRate);
+          change = `\u20B9${formatNum(e.oldRate)} \u2192 <b>\u20B9${formatNum(e.newRate)}</b> ${up ? '\u25B2' : '\u25BC'}`;
+          colour = up ? '#0f766e' : '#b45309';
+        }
+
+        return `
+        <tr style="border-bottom:1px solid #eee;">
+          <td style="padding:6px; white-space:nowrap; color:var(--text-muted);">${whenText}</td>
+          <td style="padding:6px;"><b>${escapeHtml(e.grade)}</b><br>
+            <span style="font-size:10px; color:${e.site ? '#111827' : 'var(--text-muted)'};">${e.site ? escapeHtml(e.site) : 'All sites (default)'}</span></td>
+          <td style="padding:6px; color:${colour};">${change}</td>
+          <td style="padding:6px;">${escapeHtml(e.changedBy || '\u2014')}</td>
+          <td style="padding:6px; color:var(--text-muted);">${escapeHtml(e.source || '\u2014')}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    // Reloads the trail if it happens to be open, so a rate changed on this screen appears in
+    // the history immediately instead of only after closing and reopening the panel.
+    function refreshRateHistoryIfOpen(custId) {
+      const panel = document.getElementById('rate-history-panel');
+      if (panel && panel.style.display !== 'none') loadRateHistory(custId);
+    }
+
     async function addCustomerCustomRate() {
       const custId = document.getElementById('cust-id').value;
       if(!custId) return;
@@ -4146,10 +4262,11 @@ table.list-table tbody td {
       if(rateIdx >= 0) pricing[rateIdx] = item; else pricing.push(item);
 
       try{
-        await Api.customers.update(custId, { ...c, pricing });
+        await Api.customers.update(custId, { ...c, pricing, pricingChangeSource: 'Customers tab' });
         await refreshCustomers();
         renderCustomerCustomRatesTable(custId);
         renderCustomersTable();
+        refreshRateHistoryIfOpen(custId);
 
         document.getElementById('cust-rate-grade').value = '';
         document.getElementById('cust-rate-val').value = '';
@@ -4167,10 +4284,11 @@ table.list-table tbody td {
       const pricing = (c.pricing || []).filter((r, i) => i !== index);
 
       try{
-        await Api.customers.update(custId, { ...c, pricing });
+        await Api.customers.update(custId, { ...c, pricing, pricingChangeSource: 'Customers tab' });
         await refreshCustomers();
         renderCustomerCustomRatesTable(custId);
         renderCustomersTable();
+        refreshRateHistoryIfOpen(custId);
         showToast('Custom rate deleted', 'success');
       }catch(e){
         showToast(e.message || 'Could not delete rate.', 'error');
@@ -4552,7 +4670,7 @@ table.list-table tbody td {
           hsnCode: document.getElementById('hsnCode')?.value || APP.DEFAULT_HSN_CODE,
           hsnDesc: document.getElementById('hsnDesc')?.value || APP.DEFAULT_HSN_DESC,
         });
-        upsertCustomerInCache(await Api.customers.update(c.id, { ...c, pricing }));
+        upsertCustomerInCache(await Api.customers.update(c.id, { ...c, pricing, pricingChangeSource: 'Invoice builder' }));
         activeClientPricing = getStoredCustomers().find(x => x.id === c.id)?.pricing || [];
         applyRateLocks();
         recalcAll();

@@ -56,6 +56,30 @@ CREATE TABLE IF NOT EXISTS customer_pricing (
 ALTER TABLE customer_pricing ADD COLUMN IF NOT EXISTS site text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS customer_pricing_customer_idx ON customer_pricing (customer_id);
 
+-- ======= RATE CHANGE HISTORY =======
+-- customer_pricing only ever holds today's rate; replacing one destroyed what it used to be,
+-- so "who changed this and when" had no answer at all. Every add, change and removal of an
+-- agreed rate appends a row here (see recordPricingHistory in api/_lib/pricing.js), which is
+-- the record the Customers tab reads back.
+--
+-- customer_id goes NULL rather than cascading when a customer is deleted: the point of an
+-- audit trail is that it outlives the thing it describes, and customer_name keeps it readable.
+-- old_rate is NULL for an added rate, new_rate is NULL for a removed one.
+CREATE TABLE IF NOT EXISTS customer_pricing_history (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_id   uuid REFERENCES customers(id) ON DELETE SET NULL,
+  customer_name text NOT NULL DEFAULT '',
+  grade         text NOT NULL DEFAULT '',
+  site          text NOT NULL DEFAULT '',
+  action        text NOT NULL DEFAULT 'changed', -- added | changed | removed
+  old_rate      numeric(12,2),
+  new_rate      numeric(12,2),
+  source        text NOT NULL DEFAULT '',        -- where the change came from
+  changed_by    text NOT NULL DEFAULT '',        -- session username
+  changed_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS customer_pricing_history_customer_idx ON customer_pricing_history (customer_id, changed_at DESC);
+
 -- ======= INVOICES =======
 CREATE TABLE IF NOT EXISTS invoices (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),

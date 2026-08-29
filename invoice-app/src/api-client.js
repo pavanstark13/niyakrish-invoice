@@ -76,6 +76,7 @@ export const Api = {
     create: (c) => apiFetch('/customers', { method: 'POST', body: c }),
     update: (id, c) => apiFetch('/customers?id=' + enc(id), { method: 'PUT', body: c }),
     delete: (id) => apiFetch('/customers?id=' + enc(id), { method: 'DELETE' }),
+    pricingHistory: (id) => apiFetch('/customers?action=pricing-history' + (id ? '&id=' + enc(id) : '')),
   },
 
   payments: {
